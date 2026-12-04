@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::config::{load_pinned_services, save_pinned_services, PinnedService};
-use crate::systemd::{SystemdClient, UnitInfo};
+use crate::systemd::{ServiceScope, SystemdClient, UnitInfo};
 use crate::ui::{view_confirm_add, view_edit, view_main, view_manage};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -15,7 +15,7 @@ pub enum AppletView {
     Main,
     Manage,
     Edit(usize),
-    ConfirmAdd(String),
+    ConfirmAdd(String, ServiceScope),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +29,8 @@ pub struct SystemdApplet {
     pub core: Core,
     pub client: Option<SystemdClient>,
     pub services: Vec<UnitInfo>,
-    pub pending_actions: HashMap<String, PendingAction>,
+    pub services_loaded: bool,
+    pub pending_actions: HashMap<(String, ServiceScope), PendingAction>,
     pub error_message: Option<String>,
     pub pinned_services: Vec<PinnedService>,
     pub current_view: AppletView,
@@ -45,10 +46,10 @@ pub enum Message {
     ServicesFetched(Result<Vec<UnitInfo>, String>),
     Refresh,
     RefreshFull,
-    Start(String),
-    Stop(String),
-    Restart(String),
-    ActionCompleted(String, Result<(), String>),
+    Start(String, ServiceScope),
+    Stop(String, ServiceScope),
+    Restart(String, ServiceScope),
+    ActionCompleted(String, ServiceScope, Result<(), String>),
     PopupClosed(WindowId),
     ClosePopupAndReset(WindowId),
     OpenPopup(cosmic::surface::Action),
@@ -61,8 +62,8 @@ pub enum Message {
     RemoveService(usize),
     AddServiceInputChanged(String),
     AddService,
-    GoToConfirmAdd(String),
-    SaveNewService(String),
+    GoToConfirmAdd(String, ServiceScope),
+    SaveNewService(String, ServiceScope),
     EditLabelInputChanged(String),
     SaveEditLabel(usize),
 }
@@ -70,7 +71,7 @@ pub enum Message {
 impl SystemdApplet {
     /// Determines whether the toggle button for a service should be shown as active (ON).
     pub fn is_service_active(&self, service: &UnitInfo) -> bool {
-        if let Some(pending) = self.pending_actions.get(&service.id) {
+        if let Some(pending) = self.pending_actions.get(&(service.id.clone(), service.scope)) {
             return match pending {
                 PendingAction::Starting | PendingAction::Restarting => true,
                 PendingAction::Stopping => false,
@@ -91,7 +92,7 @@ impl SystemdApplet {
 
     /// Formats the status string shown next to a pinned service.
     pub fn service_status_text(&self, service: &UnitInfo) -> String {
-        if let Some(pending) = self.pending_actions.get(&service.id) {
+        if let Some(pending) = self.pending_actions.get(&(service.id.clone(), service.scope)) {
             match pending {
                 PendingAction::Starting if service.active_state != "active" => {
                     return "activating (start)".to_string();
@@ -118,7 +119,7 @@ impl SystemdApplet {
         self.pinned_services.iter().any(|pinned| {
             self.services
                 .iter()
-                .find(|s| s.id == pinned.id)
+                .find(|s| s.id == pinned.id && s.scope == pinned.scope)
                 .map(|s| {
                     s.job_id != 0
                         || s.active_state == "activating"
@@ -152,6 +153,7 @@ impl Application for SystemdApplet {
                 core,
                 client: None,
                 services: Vec::new(),
+                services_loaded: false,
                 pending_actions: HashMap::new(),
                 error_message: None,
                 pinned_services: load_pinned_services(),
@@ -206,8 +208,13 @@ impl Application for SystemdApplet {
             }
             Message::ServicesFetched(Ok(services)) => {
                 self.services = services;
-                self.pending_actions.retain(|id, action| {
-                    if let Some(svc) = self.services.iter().find(|s| &s.id == id) {
+                self.services_loaded = true;
+                self.pending_actions.retain(|(id, scope), action| {
+                    if let Some(svc) = self
+                        .services
+                        .iter()
+                        .find(|s| &s.id == id && s.scope == *scope)
+                    {
                         match action {
                             PendingAction::Starting | PendingAction::Restarting => {
                                 svc.job_id != 0
@@ -257,71 +264,94 @@ impl Application for SystemdApplet {
                     );
                 }
             }
-            Message::Start(unit_id) => {
+            Message::Start(unit_id, scope) => {
                 if let Some(client) = &self.client {
                     self.pending_actions
-                        .insert(unit_id.clone(), PendingAction::Starting);
+                        .insert((unit_id.clone(), scope), PendingAction::Starting);
                     let client_clone = client.clone();
                     let id_for_done = unit_id.clone();
                     return AppTask::perform(
                         async move {
                             client_clone
-                                .start_unit(&unit_id)
+                                .start_unit(&unit_id, scope)
                                 .await
                                 .map_err(|e| e.to_string())
                         },
                         move |res| {
-                            cosmic::Action::App(Message::ActionCompleted(id_for_done.clone(), res))
+                            cosmic::Action::App(Message::ActionCompleted(
+                                id_for_done.clone(),
+                                scope,
+                                res,
+                            ))
                         },
                     );
                 }
             }
-            Message::Stop(unit_id) => {
+            Message::Stop(unit_id, scope) => {
                 if let Some(client) = &self.client {
                     self.pending_actions
-                        .insert(unit_id.clone(), PendingAction::Stopping);
+                        .insert((unit_id.clone(), scope), PendingAction::Stopping);
                     let client_clone = client.clone();
                     let id_for_done = unit_id.clone();
                     return AppTask::perform(
                         async move {
                             client_clone
-                                .stop_unit(&unit_id)
+                                .stop_unit(&unit_id, scope)
                                 .await
                                 .map_err(|e| e.to_string())
                         },
                         move |res| {
-                            cosmic::Action::App(Message::ActionCompleted(id_for_done.clone(), res))
+                            cosmic::Action::App(Message::ActionCompleted(
+                                id_for_done.clone(),
+                                scope,
+                                res,
+                            ))
                         },
                     );
                 }
             }
-            Message::Restart(unit_id) => {
+            Message::Restart(unit_id, scope) => {
                 if let Some(client) = &self.client {
                     self.pending_actions
-                        .insert(unit_id.clone(), PendingAction::Restarting);
+                        .insert((unit_id.clone(), scope), PendingAction::Restarting);
                     let client_clone = client.clone();
                     let id_for_done = unit_id.clone();
                     return AppTask::perform(
                         async move {
                             client_clone
-                                .restart_unit(&unit_id)
+                                .restart_unit(&unit_id, scope)
                                 .await
                                 .map_err(|e| e.to_string())
                         },
                         move |res| {
-                            cosmic::Action::App(Message::ActionCompleted(id_for_done.clone(), res))
+                            cosmic::Action::App(Message::ActionCompleted(
+                                id_for_done.clone(),
+                                scope,
+                                res,
+                            ))
                         },
                     );
                 }
             }
-            Message::ActionCompleted(unit_id, res) => {
-                self.pending_actions.remove(&unit_id);
-                match res {
-                    Ok(()) => self.error_message = None,
-                    Err(e) => self.error_message = Some(e),
-                }
-                let immediate_refresh =
-                    AppTask::perform(async {}, |_| cosmic::Action::App(Message::Refresh));
+            Message::ActionCompleted(unit_id, scope, res) => {
+                self.pending_actions.remove(&(unit_id, scope));
+                let had_error = match res {
+                    Ok(()) => {
+                        self.error_message = None;
+                        false
+                    }
+                    Err(e) => {
+                        self.error_message = Some(e);
+                        true
+                    }
+                };
+                let immediate_refresh = AppTask::perform(async {}, move |_| {
+                    if had_error {
+                        cosmic::Action::App(Message::RefreshFull)
+                    } else {
+                        cosmic::Action::App(Message::Refresh)
+                    }
+                });
                 let delayed_refresh = AppTask::perform(
                     async {
                         tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -412,42 +442,50 @@ impl Application for SystemdApplet {
                         format!("{}.service", raw)
                     };
 
-                    let matched_id = self
+                    let matches: Vec<(String, ServiceScope)> = self
                         .services
                         .iter()
-                        .find(|u| {
+                        .filter(|u| {
                             u.id.eq_ignore_ascii_case(raw)
                                 || u.id.eq_ignore_ascii_case(&candidate_with_ext)
                         })
-                        .map(|u| u.id.clone());
+                        .map(|u| (u.id.clone(), u.scope))
+                        .collect();
 
-                    if let Some(s) = matched_id {
-                        if self.pinned_services.iter().any(|pinned| pinned.id == s) {
-                            self.add_service_error = Some("Service is already added.".to_string());
-                        } else {
-                            self.edit_label_input = s.clone();
-                            self.current_view = AppletView::ConfirmAdd(s);
-                            self.add_service_input.clear();
-                            self.add_service_error = None;
-
-                            let focus_task = cosmic::widget::text_input::focus::<Message>(
-                                cosmic::iced::widget::Id::new("confirm_label_input"),
-                            );
-                            return focus_task.map(cosmic::Action::App);
-                        }
-                    } else {
+                    if matches.is_empty() {
                         self.add_service_error = Some("Service not found.".to_string());
+                    } else if let Some((s, scope)) = matches.into_iter().find(|(id, sc)| {
+                        !self
+                            .pinned_services
+                            .iter()
+                            .any(|pinned| &pinned.id == id && pinned.scope == *sc)
+                    }) {
+                        self.edit_label_input = s.clone();
+                        self.current_view = AppletView::ConfirmAdd(s, scope);
+                        self.add_service_input.clear();
+                        self.add_service_error = None;
+
+                        let focus_task = cosmic::widget::text_input::focus::<Message>(
+                            cosmic::iced::widget::Id::new("confirm_label_input"),
+                        );
+                        return focus_task.map(cosmic::Action::App);
+                    } else {
+                        self.add_service_error = Some("Service is already added.".to_string());
                     }
                 }
             }
-            Message::GoToConfirmAdd(s) => {
+            Message::GoToConfirmAdd(s, scope) => {
                 let s = s.trim().to_string();
                 if !s.is_empty() {
-                    if self.pinned_services.iter().any(|pinned| pinned.id == s) {
+                    if self
+                        .pinned_services
+                        .iter()
+                        .any(|pinned| pinned.id == s && pinned.scope == scope)
+                    {
                         self.add_service_error = Some("Service is already added.".to_string());
                     } else {
                         self.edit_label_input = s.clone();
-                        self.current_view = AppletView::ConfirmAdd(s);
+                        self.current_view = AppletView::ConfirmAdd(s, scope);
                         self.add_service_input.clear();
                         self.add_service_error = None;
 
@@ -458,13 +496,13 @@ impl Application for SystemdApplet {
                     }
                 }
             }
-            Message::SaveNewService(id) => {
+            Message::SaveNewService(id, scope) => {
                 let label = if self.edit_label_input.trim().is_empty() {
                     id.clone()
                 } else {
                     self.edit_label_input.trim().to_string()
                 };
-                self.pinned_services.push(PinnedService { id, label });
+                self.pinned_services.push(PinnedService { id, label, scope });
                 save_pinned_services(&self.pinned_services);
                 self.current_view = AppletView::Manage;
             }
@@ -526,7 +564,9 @@ impl Application for SystemdApplet {
                                 AppletView::Main => view_main(state),
                                 AppletView::Manage => view_manage(state),
                                 AppletView::Edit(idx) => view_edit(state, idx),
-                                AppletView::ConfirmAdd(ref id) => view_confirm_add(state, id),
+                                AppletView::ConfirmAdd(ref id, scope) => {
+                                    view_confirm_add(state, id, scope)
+                                }
                             };
 
                             let content = content_col.push(view_content).spacing(20).padding(20);

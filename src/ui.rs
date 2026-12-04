@@ -4,7 +4,7 @@ use cosmic::widget::{button, column, row, scrollable, text, text_input, toggler,
 use cosmic::Element;
 
 use crate::app::{Message, PendingAction, SystemdApplet};
-use crate::systemd::UnitInfo;
+use crate::systemd::{ServiceScope, UnitInfo};
 
 /// Truncates a string to at most `max_chars` characters, appending `…` if truncated,
 /// so single-line labels never wrap or overlap with adjacent UI elements.
@@ -23,28 +23,16 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
 
 pub fn view_main(state: &SystemdApplet) -> Element<'_, Message> {
     let mut list = column![].spacing(12);
-    if state.services.is_empty() && state.error_message.is_none() {
+    if !state.services_loaded && state.error_message.is_none() {
         list = list.push(text("Loading services..."));
     } else if state.pinned_services.is_empty() {
         list = list.push(text("No pinned services found."));
     } else {
-        for pinned in &state.pinned_services {
-            let (is_active, status_text) =
-                if let Some(service) = state.services.iter().find(|s| s.id == pinned.id) {
-                    (
-                        state.is_service_active(service),
-                        state.service_status_text(service),
-                    )
-                } else {
-                    let pending_active = matches!(
-                        state.pending_actions.get(&pinned.id),
-                        Some(PendingAction::Starting | PendingAction::Restarting)
-                    );
-                    (pending_active, "inactive (dead)".to_string())
-                };
-
-            let unit_id = pinned.id.clone();
-            let unit_id_for_toggle = unit_id.clone();
+        for (i, pinned) in state.pinned_services.iter().enumerate() {
+            let service_opt = state
+                .services
+                .iter()
+                .find(|s| s.id == pinned.id && s.scope == pinned.scope);
 
             let display_name = if pinned.label.is_empty() {
                 &pinned.id
@@ -52,29 +40,75 @@ pub fn view_main(state: &SystemdApplet) -> Element<'_, Message> {
                 &pinned.label
             };
 
-            let info_col = column![
-                text(truncate_text(display_name, 30)).size(15),
-                text(truncate_text(&status_text, 36)).size(12),
-            ]
-            .spacing(3)
-            .width(Length::Fill);
+            let scope_suffix = if pinned.scope == ServiceScope::User {
+                " • user"
+            } else {
+                ""
+            };
 
-            let row_content = row![
-                info_col,
-                toggler(is_active).on_toggle(move |t| {
-                    if t {
-                        Message::Start(unit_id_for_toggle.clone())
-                    } else {
-                        Message::Stop(unit_id_for_toggle.clone())
-                    }
-                }),
-                button::icon(cosmic::widget::icon::from_name("view-refresh-symbolic"))
-                    .on_press(Message::Restart(unit_id)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
+            if let Some(service) = service_opt {
+                let is_active = state.is_service_active(service);
+                let status_text = format!("{}{}", state.service_status_text(service), scope_suffix);
 
-            list = list.push(row_content);
+                let unit_id = pinned.id.clone();
+                let unit_id_for_toggle = unit_id.clone();
+                let scope = pinned.scope;
+
+                let info_col = column![
+                    text(truncate_text(display_name, 30)).size(15),
+                    text(truncate_text(&status_text, 36)).size(12),
+                ]
+                .spacing(3)
+                .width(Length::Fill);
+
+                let row_content = row![
+                    info_col,
+                    toggler(is_active).on_toggle(move |t| {
+                        if t {
+                            Message::Start(unit_id_for_toggle.clone(), scope)
+                        } else {
+                            Message::Stop(unit_id_for_toggle.clone(), scope)
+                        }
+                    }),
+                    button::icon(cosmic::widget::icon::from_name("view-refresh-symbolic"))
+                        .on_press(Message::Restart(unit_id, scope)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center);
+
+                list = list.push(row_content);
+            } else {
+                let pending_active = matches!(
+                    state.pending_actions.get(&(pinned.id.clone(), pinned.scope)),
+                    Some(PendingAction::Starting | PendingAction::Restarting)
+                );
+                let status_text = if state.services_loaded && !pending_active {
+                    format!("unit not found{}", scope_suffix)
+                } else {
+                    format!("inactive (dead){}", scope_suffix)
+                };
+
+                let info_col = column![
+                    text(truncate_text(display_name, 30)).size(15),
+                    text(truncate_text(&status_text, 36)).size(12),
+                ]
+                .spacing(3)
+                .width(Length::Fill);
+
+                let remove_btn = tooltip(
+                    button::icon(cosmic::widget::icon::from_name("edit-delete-symbolic"))
+                        .class(cosmic::theme::Button::Destructive)
+                        .on_press(Message::RemoveService(i)),
+                    text("Remove missing service"),
+                    Position::Top,
+                );
+
+                let row_content = row![info_col, remove_btn]
+                    .spacing(10)
+                    .align_y(Alignment::Center);
+
+                list = list.push(row_content);
+            }
         }
     }
 
@@ -82,7 +116,13 @@ pub fn view_main(state: &SystemdApplet) -> Element<'_, Message> {
         .on_press(Message::GoToManage)
         .width(Length::Fill);
 
-    column![text("Services").size(18), list, manage_btn]
+    let header = row![
+        text("Services").size(18).width(Length::Fill),
+        text(concat!("v", env!("CARGO_PKG_VERSION"))).size(12),
+    ]
+    .align_y(Alignment::Center);
+
+    column![header, list, manage_btn]
         .spacing(12)
         .width(Length::Fixed(380.0))
         .into()
@@ -103,9 +143,23 @@ pub fn view_manage(state: &SystemdApplet) -> Element<'_, Message> {
             &pinned.label
         };
 
+        let mut subtitle = if pinned.scope == ServiceScope::User {
+            format!("{} (user)", pinned.id)
+        } else {
+            pinned.id.clone()
+        };
+        if state.services_loaded
+            && !state
+                .services
+                .iter()
+                .any(|s| s.id == pinned.id && s.scope == pinned.scope)
+        {
+            subtitle.push_str(" • not found");
+        }
+
         let text_col = column![
             text(truncate_text(label_text, 26)).size(15),
-            text(truncate_text(&pinned.id, 32)).size(12),
+            text(truncate_text(&subtitle, 32)).size(12),
         ]
         .spacing(3)
         .width(Length::Fill);
@@ -177,7 +231,7 @@ pub fn view_manage(state: &SystemdApplet) -> Element<'_, Message> {
                 !state
                     .pinned_services
                     .iter()
-                    .any(|pinned| pinned.id == service.id)
+                    .any(|pinned| pinned.id == service.id && pinned.scope == service.scope)
             })
             .filter_map(|service| {
                 let id_lower = service.id.to_lowercase();
@@ -198,8 +252,13 @@ pub fn view_manage(state: &SystemdApplet) -> Element<'_, Message> {
 
         let mut autocomplete_list = column![].spacing(6);
         for (_, service) in matches.into_iter().take(25) {
-            let btn = button::text(truncate_text(&service.id, 38))
-                .on_press(Message::GoToConfirmAdd(service.id.clone()))
+            let label = if service.scope == ServiceScope::User {
+                format!("{} (user)", service.id)
+            } else {
+                service.id.clone()
+            };
+            let btn = button::text(truncate_text(&label, 38))
+                .on_press(Message::GoToConfirmAdd(service.id.clone(), service.scope))
                 .width(Length::Fill);
             autocomplete_list = autocomplete_list.push(btn);
         }
@@ -237,19 +296,28 @@ pub fn view_edit(state: &SystemdApplet, idx: usize) -> Element<'_, Message> {
         .into()
 }
 
-pub fn view_confirm_add<'a>(state: &'a SystemdApplet, id: &'a str) -> Element<'a, Message> {
-    let header = text(format!("Add Service: {}", truncate_text(id, 28))).size(18);
+pub fn view_confirm_add<'a>(
+    state: &'a SystemdApplet,
+    id: &'a str,
+    scope: ServiceScope,
+) -> Element<'a, Message> {
+    let title_id = if scope == ServiceScope::User {
+        format!("{} (user)", id)
+    } else {
+        id.to_string()
+    };
+    let header = text(format!("Add Service: {}", truncate_text(&title_id, 28))).size(18);
 
     let id_clone = id.to_string();
     let edit_row = text_input("Custom Label", &state.edit_label_input)
         .id(cosmic::iced::widget::Id::new("confirm_label_input"))
         .on_input(Message::EditLabelInputChanged)
-        .on_submit(move |_| Message::SaveNewService(id_clone.clone()));
+        .on_submit(move |_| Message::SaveNewService(id_clone.clone(), scope));
 
     let id_clone2 = id.to_string();
     let actions = row![
         button::standard("Cancel").on_press(Message::GoToManage),
-        button::standard("Save/Pin").on_press(Message::SaveNewService(id_clone2)),
+        button::standard("Save/Pin").on_press(Message::SaveNewService(id_clone2, scope)),
     ]
     .spacing(10);
 

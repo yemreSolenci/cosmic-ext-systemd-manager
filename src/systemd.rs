@@ -28,11 +28,54 @@ pub fn is_valid_service_name(name: &str) -> bool {
     })
 }
 
-/// Represents a single unit returned by the systemd ListUnits D-Bus call.
+/// Identifies whether a systemd unit belongs to the system manager or the user session manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceScope {
+    #[default]
+    System,
+    User,
+}
+
+/// Raw unit tuple returned by the systemd ListUnits D-Bus call.
 /// The structure signature maps to `(ssssssouso)`.
-#[derive(Debug, Clone, Serialize, Deserialize, zbus::zvariant::Type)]
+#[derive(Debug, Clone, zbus::zvariant::Type, Deserialize)]
+struct RawUnitInfo {
+    id: String,
+    description: String,
+    load_state: String,
+    active_state: String,
+    sub_state: String,
+    following: String,
+    unit_path: zbus::zvariant::OwnedObjectPath,
+    job_id: u32,
+    job_type: String,
+    job_path: zbus::zvariant::OwnedObjectPath,
+}
+
+impl RawUnitInfo {
+    fn into_unit_info(self, scope: ServiceScope) -> UnitInfo {
+        UnitInfo {
+            id: self.id,
+            scope,
+            description: self.description,
+            load_state: self.load_state,
+            active_state: self.active_state,
+            sub_state: self.sub_state,
+            following: self.following,
+            unit_path: self.unit_path,
+            job_id: self.job_id,
+            job_type: self.job_type,
+            job_path: self.job_path,
+        }
+    }
+}
+
+/// Represents a systemd service unit along with its manager scope (system or user).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnitInfo {
     pub id: String,
+    pub scope: ServiceScope,
     pub description: String,
     pub load_state: String,
     pub active_state: String,
@@ -58,7 +101,7 @@ struct CachedUnitFile {
 )]
 pub trait SystemdManager {
     /// Returns a list of all currently loaded units.
-    fn list_units(&self) -> Result<Vec<UnitInfo>>;
+    fn list_units(&self) -> Result<Vec<RawUnitInfo>>;
 
     /// Returns a list of all unit files on disk: `(file_path, unit_file_state)`.
     fn list_unit_files(&self) -> Result<Vec<(String, String)>>;
@@ -94,17 +137,70 @@ pub trait SystemdUnit {
     fn description(&self) -> Result<String>;
 }
 
-/// Safely reads the `Description=` field from a systemd unit file on disk.
-/// Verifies the path is a regular file of bounded size and reads at most 8 KiB.
-fn read_unit_file_description(file_path: &str) -> String {
-    const ALLOWED_PREFIXES: &[&str] = &[
+/// Returns true if `file_path` is under a recognized systemd unit directory for `scope`.
+fn is_allowed_unit_path(file_path: &str, scope: ServiceScope) -> bool {
+    const SYSTEM_PREFIXES: &[&str] = &[
         "/etc/systemd/",
         "/run/systemd/",
         "/usr/lib/systemd/",
         "/lib/systemd/",
         "/usr/local/lib/systemd/",
     ];
-    if !ALLOWED_PREFIXES.iter().any(|p| file_path.starts_with(p)) {
+    const USER_STATIC_PREFIXES: &[&str] = &[
+        "/etc/systemd/user/",
+        "/run/systemd/user/",
+        "/usr/lib/systemd/user/",
+        "/lib/systemd/user/",
+        "/usr/local/lib/systemd/user/",
+    ];
+
+    match scope {
+        ServiceScope::System => SYSTEM_PREFIXES.iter().any(|p| file_path.starts_with(p)),
+        ServiceScope::User => {
+            if USER_STATIC_PREFIXES
+                .iter()
+                .any(|p| file_path.starts_with(p))
+            {
+                return true;
+            }
+            let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+                });
+            if let Some(dir) = config_dir {
+                let prefix = dir.join("systemd/user");
+                if Path::new(file_path).starts_with(&prefix) {
+                    return true;
+                }
+            }
+            let data_dir = std::env::var_os("XDG_DATA_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(|h| std::path::PathBuf::from(h).join(".local/share"))
+                });
+            if let Some(dir) = data_dir {
+                let prefix = dir.join("systemd/user");
+                if Path::new(file_path).starts_with(&prefix) {
+                    return true;
+                }
+            }
+            if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+                let prefix = std::path::PathBuf::from(runtime_dir).join("systemd/user");
+                if Path::new(file_path).starts_with(&prefix) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Safely reads the `Description=` field from a systemd unit file on disk.
+/// Verifies the path is a regular file of bounded size and reads at most 8 KiB.
+fn read_unit_file_description(file_path: &str, scope: ServiceScope) -> String {
+    if !is_allowed_unit_path(file_path, scope) {
         return String::new();
     }
 
@@ -128,28 +224,49 @@ fn read_unit_file_description(file_path: &str) -> String {
     String::new()
 }
 
-/// A client wrapper to simplify interacting with the systemd D-Bus API.
+/// A client wrapper to simplify interacting with both system and user systemd D-Bus APIs.
 #[derive(Clone, Debug)]
 pub struct SystemdClient {
-    connection: Connection,
-    unit_files_cache: Arc<Mutex<Vec<CachedUnitFile>>>,
+    system_connection: Connection,
+    session_connection: Option<Connection>,
+    system_unit_files_cache: Arc<Mutex<Vec<CachedUnitFile>>>,
+    user_unit_files_cache: Arc<Mutex<Vec<CachedUnitFile>>>,
 }
 
 impl SystemdClient {
-    /// Initialize a new D-Bus system connection.
+    /// Initialize D-Bus connections to the system manager and (if available) the user session manager.
     pub async fn new() -> Result<Self> {
-        let connection = Connection::system().await?;
+        let system_connection = Connection::system().await?;
+        let session_connection = Connection::session().await.ok();
         let client = Self {
-            connection,
-            unit_files_cache: Arc::new(Mutex::new(Vec::new())),
+            system_connection,
+            session_connection,
+            system_unit_files_cache: Arc::new(Mutex::new(Vec::new())),
+            user_unit_files_cache: Arc::new(Mutex::new(Vec::new())),
         };
         let _ = client.refresh_unit_files().await;
         Ok(client)
     }
 
-    /// Refresh the cached list of `.service` unit files from systemd (`ListUnitFiles`).
-    pub async fn refresh_unit_files(&self) -> Result<()> {
-        let proxy = SystemdManagerProxy::new(&self.connection).await?;
+    fn connection_for_scope(&self, scope: ServiceScope) -> Result<&Connection> {
+        match scope {
+            ServiceScope::System => Ok(&self.system_connection),
+            ServiceScope::User => self.session_connection.as_ref().ok_or_else(|| {
+                zbus::Error::Failure("User systemd session bus is not available".to_string())
+            }),
+        }
+    }
+
+    fn cache_for_scope(&self, scope: ServiceScope) -> &Arc<Mutex<Vec<CachedUnitFile>>> {
+        match scope {
+            ServiceScope::System => &self.system_unit_files_cache,
+            ServiceScope::User => &self.user_unit_files_cache,
+        }
+    }
+
+    async fn refresh_unit_files_for_scope(&self, scope: ServiceScope) -> Result<()> {
+        let conn = self.connection_for_scope(scope)?;
+        let proxy = SystemdManagerProxy::new(conn).await?;
         let unit_files = proxy.list_unit_files().await?;
 
         let mut cached = Vec::new();
@@ -163,7 +280,7 @@ impl SystemdClient {
             if !is_valid_service_name(file_name) {
                 continue;
             }
-            let description = read_unit_file_description(&file_path);
+            let description = read_unit_file_description(&file_path, scope);
             cached.push(CachedUnitFile {
                 id: file_name.to_string(),
                 file_state,
@@ -171,42 +288,51 @@ impl SystemdClient {
             });
         }
 
-        if let Ok(mut guard) = self.unit_files_cache.lock() {
+        if let Ok(mut guard) = self.cache_for_scope(scope).lock() {
             *guard = cached;
         }
         Ok(())
     }
 
-    /// Fetch all `.service` units, combining loaded units (`ListUnits`) with
-    /// unloaded/disabled unit files on disk (`ListUnitFiles`).
-    pub async fn list_services(&self) -> Result<Vec<UnitInfo>> {
-        let need_cache_init = self
-            .unit_files_cache
-            .lock()
-            .map(|g| g.is_empty())
-            .unwrap_or(true);
+    /// Refresh the cached list of `.service` unit files from system and user managers.
+    pub async fn refresh_unit_files(&self) -> Result<()> {
+        let sys_res = self.refresh_unit_files_for_scope(ServiceScope::System).await;
+        if self.session_connection.is_some() {
+            let _ = self.refresh_unit_files_for_scope(ServiceScope::User).await;
+        }
+        sys_res
+    }
+
+    async fn list_services_for_scope(&self, scope: ServiceScope) -> Result<Vec<UnitInfo>> {
+        let cache = self.cache_for_scope(scope);
+        let need_cache_init = cache.lock().map(|g| g.is_empty()).unwrap_or(true);
         if need_cache_init {
-            let _ = self.refresh_unit_files().await;
+            let _ = self.refresh_unit_files_for_scope(scope).await;
         }
 
-        let proxy = SystemdManagerProxy::new(&self.connection).await?;
+        let conn = self.connection_for_scope(scope)?;
+        let proxy = SystemdManagerProxy::new(conn).await?;
         let units = proxy.list_units().await?;
 
         let mut service_map: HashMap<String, UnitInfo> = units
             .into_iter()
             .filter(|u| is_valid_service_name(&u.id) && u.load_state != "not-found")
-            .map(|u| (u.id.clone(), u))
+            .map(|u| {
+                let info = u.into_unit_info(scope);
+                (info.id.clone(), info)
+            })
             .collect();
 
         let default_path =
             zbus::zvariant::OwnedObjectPath::try_from("/org/freedesktop/systemd1")?;
 
-        if let Ok(cached_files) = self.unit_files_cache.lock() {
+        if let Ok(cached_files) = cache.lock() {
             for unit_file in cached_files.iter() {
                 service_map
                     .entry(unit_file.id.clone())
                     .or_insert_with(|| UnitInfo {
                         id: unit_file.id.clone(),
+                        scope,
                         description: unit_file.description.clone(),
                         load_state: unit_file.file_state.clone(),
                         active_state: "inactive".to_string(),
@@ -220,9 +346,19 @@ impl SystemdClient {
             }
         }
 
-        let mut services: Vec<UnitInfo> = service_map.into_values().collect();
-        services.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(service_map.into_values().collect())
+    }
 
+    /// Fetch all `.service` units across system and user managers, combining loaded units
+    /// (`ListUnits`) with unloaded/disabled unit files on disk (`ListUnitFiles`).
+    pub async fn list_services(&self) -> Result<Vec<UnitInfo>> {
+        let mut services = self.list_services_for_scope(ServiceScope::System).await?;
+        if self.session_connection.is_some() {
+            if let Ok(user_services) = self.list_services_for_scope(ServiceScope::User).await {
+                services.extend(user_services);
+            }
+        }
+        services.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.scope.cmp(&b.scope)));
         Ok(services)
     }
 
@@ -233,13 +369,18 @@ impl SystemdClient {
     }
 
     /// Query the current `(active_state, sub_state)` of a unit directly via D-Bus.
-    pub async fn get_unit_state(&self, unit_id: &str) -> Result<(String, String)> {
+    pub async fn get_unit_state(
+        &self,
+        unit_id: &str,
+        scope: ServiceScope,
+    ) -> Result<(String, String)> {
         if !is_valid_service_name(unit_id) {
             return Err(zbus::Error::Failure("Invalid service unit name".to_string()));
         }
-        let manager = SystemdManagerProxy::new(&self.connection).await?;
+        let conn = self.connection_for_scope(scope)?;
+        let manager = SystemdManagerProxy::new(conn).await?;
         let unit_path = manager.load_unit(unit_id).await?;
-        let unit_proxy = SystemdUnitProxy::builder(&self.connection)
+        let unit_proxy = SystemdUnitProxy::builder(conn)
             .path(unit_path)?
             .build()
             .await?;
@@ -249,10 +390,10 @@ impl SystemdClient {
     }
 
     /// Wait briefly for an in-flight start/stop/restart transition to settle.
-    async fn wait_for_transition(&self, unit_id: &str, target_active: bool) {
+    async fn wait_for_transition(&self, unit_id: &str, scope: ServiceScope, target_active: bool) {
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            if let Ok((active_state, sub_state)) = self.get_unit_state(unit_id).await {
+            if let Ok((active_state, sub_state)) = self.get_unit_state(unit_id, scope).await {
                 if target_active {
                     // Starting or restarting: wait while actively starting/deactivating/reloading
                     if active_state == "active" {
@@ -278,33 +419,64 @@ impl SystemdClient {
         }
     }
 
-    pub async fn start_unit(&self, unit_id: &str) -> Result<()> {
+    pub async fn start_unit(&self, unit_id: &str, scope: ServiceScope) -> Result<()> {
         if !is_valid_service_name(unit_id) {
             return Err(zbus::Error::Failure("Invalid service unit name".to_string()));
         }
-        let proxy = SystemdManagerProxy::new(&self.connection).await?;
+        let conn = self.connection_for_scope(scope)?;
+        let proxy = SystemdManagerProxy::new(conn).await?;
         proxy.start_unit(unit_id, "replace").await?;
-        self.wait_for_transition(unit_id, true).await;
+        self.wait_for_transition(unit_id, scope, true).await;
         Ok(())
     }
 
-    pub async fn stop_unit(&self, unit_id: &str) -> Result<()> {
+    pub async fn stop_unit(&self, unit_id: &str, scope: ServiceScope) -> Result<()> {
         if !is_valid_service_name(unit_id) {
             return Err(zbus::Error::Failure("Invalid service unit name".to_string()));
         }
-        let proxy = SystemdManagerProxy::new(&self.connection).await?;
+        let conn = self.connection_for_scope(scope)?;
+        let proxy = SystemdManagerProxy::new(conn).await?;
         proxy.stop_unit(unit_id, "replace").await?;
-        self.wait_for_transition(unit_id, false).await;
+        self.wait_for_transition(unit_id, scope, false).await;
         Ok(())
     }
 
-    pub async fn restart_unit(&self, unit_id: &str) -> Result<()> {
+    pub async fn restart_unit(&self, unit_id: &str, scope: ServiceScope) -> Result<()> {
         if !is_valid_service_name(unit_id) {
             return Err(zbus::Error::Failure("Invalid service unit name".to_string()));
         }
-        let proxy = SystemdManagerProxy::new(&self.connection).await?;
+        let conn = self.connection_for_scope(scope)?;
+        let proxy = SystemdManagerProxy::new(conn).await?;
         proxy.restart_unit(unit_id, "replace").await?;
-        self.wait_for_transition(unit_id, true).await;
+        self.wait_for_transition(unit_id, scope, true).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_unit_paths_respect_scope() {
+        assert!(is_allowed_unit_path(
+            "/etc/systemd/system/docker.service",
+            ServiceScope::System
+        ));
+        assert!(!is_allowed_unit_path(
+            "/home/user/.config/systemd/user/foo.service",
+            ServiceScope::System
+        ));
+        assert!(is_allowed_unit_path(
+            "/usr/lib/systemd/user/pipewire.service",
+            ServiceScope::User
+        ));
+        if let Some(home) = std::env::var_os("HOME") {
+            let user_unit = Path::new(&home)
+                .join(".config/systemd/user/antigravity-telegram.service")
+                .to_string_lossy()
+                .to_string();
+            assert!(is_allowed_unit_path(&user_unit, ServiceScope::User));
+        }
     }
 }

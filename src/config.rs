@@ -4,15 +4,17 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use crate::systemd::is_valid_service_name;
+use crate::systemd::{is_valid_service_name, ServiceScope};
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_LABEL_CHARS: usize = 128;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedService {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub scope: ServiceScope,
 }
 
 pub fn get_config_path() -> Option<PathBuf> {
@@ -72,5 +74,32 @@ pub fn save_pinned_services(services: &[PinnedService]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_pinned_service_without_scope_defaults_to_system() {
+        let json = r#"[{"id":"docker.service","label":"Docker"}]"#;
+        let parsed: Vec<PinnedService> = serde_json::from_str(json).expect("valid json");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "docker.service");
+        assert_eq!(parsed[0].label, "Docker");
+        assert_eq!(parsed[0].scope, ServiceScope::System);
+    }
+
+    #[test]
+    fn user_pinned_service_roundtrips_scope() {
+        let services = vec![PinnedService {
+            id: "antigravity-telegram.service".to_string(),
+            label: "Telegram".to_string(),
+            scope: ServiceScope::User,
+        }];
+        let json = serde_json::to_string(&services).expect("serialize");
+        let parsed: Vec<PinnedService> = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, services);
     }
 }

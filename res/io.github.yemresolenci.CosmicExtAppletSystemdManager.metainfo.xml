@@ -12,9 +12,19 @@
       <li>Real-time systemd service monitoring and control via D-Bus</li>
       <li>Persistent pinned service list with custom aliases and labels</li>
       <li>Automatic transition polling for services that auto-restart or take time to settle</li>
-      <li>Live autocomplete search across all installed and loaded system units</li>
+      <li>Live autocomplete search across all installed and loaded system and user units</li>
     </ul>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Main applet popup showing system and user services</caption>
+      <image>https://raw.githubusercontent.com/yemreSolenci/cosmic-ext-systemd-manager/v0.2.0/assets/screenshot-main.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Manage Services view for pinning, reordering, and labeling units</caption>
+      <image>https://raw.githubusercontent.com/yemreSolenci/cosmic-ext-systemd-manager/v0.2.0/assets/screenshot-manage.png</image>
+    </screenshot>
+  </screenshots>
   <provides>
     <id>com.system76.CosmicApplet</id>
   </provides>
@@ -25,6 +35,17 @@
   <url type="bugtracker">https://github.com/yemreSolenci/cosmic-ext-systemd-manager/issues</url>
   <launchable type="desktop-id">io.github.yemresolenci.CosmicExtAppletSystemdManager.desktop</launchable>
   <releases>
+    <release version="0.2.0" date="2026-12-05">
+      <description>
+        <p>Added systemd user service support, missing unit handling, and UI version display.</p>
+        <ul>
+          <li>Support for systemd user services via the session D-Bus alongside system services</li>
+          <li>Clear user scope indicators in main, manage, and search views</li>
+          <li>Graceful "unit not found" handling with one-click removal when a pinned service is deleted</li>
+          <li>Subtle version indicator in the main applet header</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-08">
       <description>
         <p>Initial release with live systemd monitoring, pin management, and search autocomplete.</p>
